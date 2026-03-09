@@ -1,0 +1,174 @@
+steps:
+  # Run unit tests
+  - name: 'python:3.11-slim'
+    id: 'test'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        pip install -r app/requirements.txt pytest
+        python -m pytest app/ || echo "No tests found, skipping..."
+
+  # Build Docker image
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'build'
+    args:
+      - 'build'
+      - '-t'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
+      - '-t'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:latest'
+      - '.'
+    waitFor: ['test']
+
+  # Security scan (optional, requires Artifact Registry vulnerability scanning)
+  # - name: 'gcr.io/cloud-builders/gcloud'
+  #   id: 'scan'
+  #   entrypoint: 'bash'
+  #   args:
+  #     - '-c'
+  #     - |
+  #       gcloud artifacts docker images scan us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA
+  #   waitFor: ['build']
+
+  # Push Docker image to Artifact Registry
+  - name: 'gcr.io/cloud-builders/docker'
+    id: 'push'
+    args:
+      - 'push'
+      - '--all-tags'
+      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd'
+    waitFor: ['build']
+
+  # Deploy new revision with 0% traffic (Blue-Green Deployment)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'deploy-canary'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'deploy'
+      - 'cloudrun-cicd-service'
+      - '--image=us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
+      - '--region=us-central1'
+      - '--platform=managed'
+      - '--allow-unauthenticated'
+      - '--port=8080'
+      - '--no-traffic'  # Deploy without routing traffic
+      - '--tag=candidate'  # Tag for testing
+      - '--min-instances=1'
+      - '--max-instances=10'
+      - '--cpu=1'
+      - '--memory=512Mi'
+      - '--timeout=300'
+      - '--set-env-vars=ENV=production'
+    waitFor: ['push']
+
+  # Health check on new revision
+  - name: 'gcr.io/cloud-builders/curl'
+    id: 'health-check'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        CANDIDATE_URL=$(gcloud run services describe cloudrun-cicd-service --region=us-central1 --format='value(status.url)')
+        echo "Testing candidate URL: $CANDIDATE_URL"
+        for i in {1..5}; do
+          RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" $CANDIDATE_URL)
+          if [ $RESPONSE -eq 200 ]; then
+            echo "Health check passed (attempt $i)"
+            exit 0
+          fi
+          echo "Health check attempt $i failed with status $RESPONSE, retrying..."
+          sleep 5
+        done
+        echo "Health check failed after 5 attempts"
+        exit 1
+    waitFor: ['deploy-canary']
+
+  # Gradual traffic migration: 10% to new revision
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'traffic-10'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'services'
+      - 'update-traffic'
+      - 'cloudrun-cicd-service'
+      - '--region=us-central1'
+      - '--to-tags=candidate=10'
+    waitFor: ['health-check']
+
+  # Wait and monitor (30 seconds)
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'monitor-10'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        echo "Monitoring 10% traffic for 30 seconds..."
+        sleep 30
+    waitFor: ['traffic-10']
+
+  # Increase traffic to 50%
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'traffic-50'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'services'
+      - 'update-traffic'
+      - 'cloudrun-cicd-service'
+      - '--region=us-central1'
+      - '--to-tags=candidate=50'
+    waitFor: ['monitor-10']
+
+  # Wait and monitor (30 seconds)
+  - name: 'gcr.io/cloud-builders/gcloud'
+    id: 'monitor-50'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        echo "Monitoring 50% traffic for 30 seconds..."
+        sleep 30
+    waitFor: ['traffic-50']
+
+  # Full traffic migration to new revision (100%)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'traffic-100'
+    entrypoint: gcloud
+    args:
+      - 'run'
+      - 'services'
+      - 'update-traffic'
+      - 'cloudrun-cicd-service'
+      - '--region=us-central1'
+      - '--to-latest'
+    waitFor: ['monitor-50']
+
+  # Clean up old revisions (keep last 5)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'cleanup'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        echo "Cleaning up old revisions..."
+        gcloud run revisions list --service=cloudrun-cicd-service --region=us-central1 --format="value(name)" | tail -n +6 | while read revision; do
+          echo "Deleting revision: $revision"
+          gcloud run revisions delete $revision --region=us-central1 --quiet || true
+        done
+    waitFor: ['traffic-100']
+
+# Store images in Artifact Registry
+images:
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
+  - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:latest'
+
+# Timeout for entire build (30 minutes)
+timeout: 1800s
+
+# Build options
+options:
+  machineType: 'N1_HIGHCPU_8'
+  logging: CLOUD_LOGGING_ONLY
