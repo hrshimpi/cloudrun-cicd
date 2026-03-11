@@ -1,174 +1,286 @@
 steps:
-  # Run unit tests
+  # Resolve environment-specific deployment values (dev or prod).
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    id: 'resolve-env'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        set -euo pipefail
+
+        if [[ "${_DEPLOY_ENV}" != "dev" && "${_DEPLOY_ENV}" != "prod" ]]; then
+          echo "Invalid _DEPLOY_ENV: ${_DEPLOY_ENV}. Allowed values: dev, prod"
+          exit 1
+        fi
+
+        if [[ "${_DEPLOY_ENV}" == "prod" ]]; then
+          SERVICE_NAME="${_SERVICE_NAME_PROD}"
+          MIN_INSTANCES="${_MIN_INSTANCES_PROD}"
+          MAX_INSTANCES="${_MAX_INSTANCES_PROD}"
+          CPU="${_CPU_PROD}"
+          MEMORY="${_MEMORY_PROD}"
+          ROLLOUT_ENABLED="true"
+          ENV_LABEL="production"
+        else
+          SERVICE_NAME="${_SERVICE_NAME_DEV}"
+          MIN_INSTANCES="${_MIN_INSTANCES_DEV}"
+          MAX_INSTANCES="${_MAX_INSTANCES_DEV}"
+          CPU="${_CPU_DEV}"
+          MEMORY="${_MEMORY_DEV}"
+          ROLLOUT_ENABLED="false"
+          ENV_LABEL="development"
+        fi
+
+        cat > /workspace/deploy.env <<EOF
+        DEPLOY_ENV=${_DEPLOY_ENV}
+        REGION=${_REGION}
+        SERVICE_NAME=${SERVICE_NAME}
+        IMAGE_URI=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}:$COMMIT_SHA
+        MIN_INSTANCES=${MIN_INSTANCES}
+        MAX_INSTANCES=${MAX_INSTANCES}
+        CPU=${CPU}
+        MEMORY=${MEMORY}
+        ROLLOUT_ENABLED=${ROLLOUT_ENABLED}
+        ENV_LABEL=${ENV_LABEL}
+        EOF
+
+        cat /workspace/deploy.env
+
+  # Run unit tests.
   - name: 'python:3.11-slim'
     id: 'test'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
+        set -euo pipefail
         pip install -r app/requirements.txt pytest
-        python -m pytest app/ || echo "No tests found, skipping..."
+        if ls app/test_*.py >/dev/null 2>&1; then
+          python -m pytest app/
+        else
+          echo "No tests found, skipping test execution."
+        fi
+    waitFor: ['resolve-env']
 
-  # Build Docker image
+  # Build Docker image.
   - name: 'gcr.io/cloud-builders/docker'
     id: 'build'
     args:
       - 'build'
       - '-t'
-      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}:$COMMIT_SHA'
       - '-t'
-      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:latest'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}:latest'
       - '.'
     waitFor: ['test']
 
-  # Security scan (optional, requires Artifact Registry vulnerability scanning)
-  # - name: 'gcr.io/cloud-builders/gcloud'
-  #   id: 'scan'
-  #   entrypoint: 'bash'
-  #   args:
-  #     - '-c'
-  #     - |
-  #       gcloud artifacts docker images scan us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA
-  #   waitFor: ['build']
-
-  # Push Docker image to Artifact Registry
+  # Push Docker image to Artifact Registry.
   - name: 'gcr.io/cloud-builders/docker'
     id: 'push'
     args:
       - 'push'
       - '--all-tags'
-      - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd'
+      - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}'
     waitFor: ['build']
 
-  # Deploy new revision with 0% traffic (Blue-Green Deployment)
+  # Deploy service. Prod deploys candidate with no traffic; dev deploys directly.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
-    id: 'deploy-canary'
-    entrypoint: gcloud
+    id: 'deploy'
+    entrypoint: 'bash'
     args:
-      - 'run'
-      - 'deploy'
-      - 'cloudrun-cicd-service'
-      - '--image=us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
-      - '--region=us-central1'
-      - '--platform=managed'
-      - '--allow-unauthenticated'
-      - '--port=8080'
-      - '--no-traffic'  # Deploy without routing traffic
-      - '--tag=candidate'  # Tag for testing
-      - '--min-instances=1'
-      - '--max-instances=10'
-      - '--cpu=1'
-      - '--memory=512Mi'
-      - '--timeout=300'
-      - '--set-env-vars=ENV=production'
+      - '-c'
+      - |
+        set -euo pipefail
+        source /workspace/deploy.env
+
+        BASE_ARGS=(
+          run deploy "${SERVICE_NAME}"
+          "--image=${IMAGE_URI}"
+          "--region=${REGION}"
+          "--platform=managed"
+          "--port=8080"
+          "--min-instances=${MIN_INSTANCES}"
+          "--max-instances=${MAX_INSTANCES}"
+          "--cpu=${CPU}"
+          "--memory=${MEMORY}"
+          "--timeout=300"
+          "--set-env-vars=ENV=${ENV_LABEL},DEPLOY_ENV=${DEPLOY_ENV}"
+        )
+
+        if [[ "${_ALLOW_UNAUTHENTICATED}" == "true" ]]; then
+          BASE_ARGS+=("--allow-unauthenticated")
+        else
+          BASE_ARGS+=("--no-allow-unauthenticated")
+        fi
+
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          gcloud "${BASE_ARGS[@]}" --no-traffic --tag=candidate
+        else
+          gcloud "${BASE_ARGS[@]}"
+        fi
     waitFor: ['push']
 
-  # Health check on new revision
-  - name: 'gcr.io/cloud-builders/curl'
+  # Health check endpoint validation.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'health-check'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
-        CANDIDATE_URL=$(gcloud run services describe cloudrun-cicd-service --region=us-central1 --format='value(status.url)')
-        echo "Testing candidate URL: $CANDIDATE_URL"
-        for i in {1..5}; do
-          RESPONSE=$(curl -s -o /dev/null -w "%{http_code}" $CANDIDATE_URL)
-          if [ $RESPONSE -eq 200 ]; then
-            echo "Health check passed (attempt $i)"
+        set -euo pipefail
+        source /workspace/deploy.env
+
+        SERVICE_JSON="$(gcloud run services describe "${SERVICE_NAME}" --region="${REGION}" --format=json)"
+
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          TARGET_URL="$(printf '%s' "${SERVICE_JSON}" | python3 -c "import json,sys; d=json.load(sys.stdin); t=[x.get('url') for x in d.get('status',{}).get('traffic',[]) if x.get('tag')=='candidate' and x.get('url')]; print(t[0] if t else '')")"
+          if [[ -z "${TARGET_URL}" ]]; then
+            echo "Candidate URL not found; cannot safely validate prod candidate revision."
+            exit 1
+          fi
+        else
+          TARGET_URL="$(printf '%s' "${SERVICE_JSON}" | python3 -c "import json,sys; d=json.load(sys.stdin); print(d.get('status',{}).get('url',''))")"
+        fi
+
+        echo "Running health checks against ${TARGET_URL}/health"
+        for i in {1..10}; do
+          STATUS_CODE="$(curl -sS -o /dev/null -w "%{http_code}" "${TARGET_URL}/health" || true)"
+          if [[ "${STATUS_CODE}" == "200" ]]; then
+            echo "Health check passed on attempt ${i}."
             exit 0
           fi
-          echo "Health check attempt $i failed with status $RESPONSE, retrying..."
+          echo "Health check attempt ${i} failed with status ${STATUS_CODE}; retrying..."
           sleep 5
         done
-        echo "Health check failed after 5 attempts"
-        exit 1
-    waitFor: ['deploy-canary']
 
-  # Gradual traffic migration: 10% to new revision
+        echo "Health check failed after all retries."
+        exit 1
+    waitFor: ['deploy']
+
+  # Prod only: shift 10% traffic to candidate.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'traffic-10'
-    entrypoint: gcloud
+    entrypoint: 'bash'
     args:
-      - 'run'
-      - 'services'
-      - 'update-traffic'
-      - 'cloudrun-cicd-service'
-      - '--region=us-central1'
-      - '--to-tags=candidate=10'
+      - '-c'
+      - |
+        set -euo pipefail
+        source /workspace/deploy.env
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          gcloud run services update-traffic "${SERVICE_NAME}" --region="${REGION}" --to-tags=candidate=10
+        else
+          echo "Skipping traffic-10 for dev deployment."
+        fi
     waitFor: ['health-check']
 
-  # Wait and monitor (30 seconds)
-  - name: 'gcr.io/cloud-builders/gcloud'
+  # Prod only: monitor after 10%.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'monitor-10'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
-        echo "Monitoring 10% traffic for 30 seconds..."
-        sleep 30
+        set -euo pipefail
+        source /workspace/deploy.env
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          echo "Monitoring at 10% traffic for 30 seconds..."
+          sleep 30
+        else
+          echo "Skipping monitor-10 for dev deployment."
+        fi
     waitFor: ['traffic-10']
 
-  # Increase traffic to 50%
+  # Prod only: shift 50% traffic to candidate.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'traffic-50'
-    entrypoint: gcloud
+    entrypoint: 'bash'
     args:
-      - 'run'
-      - 'services'
-      - 'update-traffic'
-      - 'cloudrun-cicd-service'
-      - '--region=us-central1'
-      - '--to-tags=candidate=50'
+      - '-c'
+      - |
+        set -euo pipefail
+        source /workspace/deploy.env
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          gcloud run services update-traffic "${SERVICE_NAME}" --region="${REGION}" --to-tags=candidate=50
+        else
+          echo "Skipping traffic-50 for dev deployment."
+        fi
     waitFor: ['monitor-10']
 
-  # Wait and monitor (30 seconds)
-  - name: 'gcr.io/cloud-builders/gcloud'
+  # Prod only: monitor after 50%.
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'monitor-50'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
-        echo "Monitoring 50% traffic for 30 seconds..."
-        sleep 30
+        set -euo pipefail
+        source /workspace/deploy.env
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          echo "Monitoring at 50% traffic for 30 seconds..."
+          sleep 30
+        else
+          echo "Skipping monitor-50 for dev deployment."
+        fi
     waitFor: ['traffic-50']
 
-  # Full traffic migration to new revision (100%)
+  # Prod only: route all traffic to latest.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'traffic-100'
-    entrypoint: gcloud
+    entrypoint: 'bash'
     args:
-      - 'run'
-      - 'services'
-      - 'update-traffic'
-      - 'cloudrun-cicd-service'
-      - '--region=us-central1'
-      - '--to-latest'
+      - '-c'
+      - |
+        set -euo pipefail
+        source /workspace/deploy.env
+        if [[ "${ROLLOUT_ENABLED}" == "true" ]]; then
+          gcloud run services update-traffic "${SERVICE_NAME}" --region="${REGION}" --to-latest
+        else
+          echo "Skipping traffic-100 for dev deployment."
+        fi
     waitFor: ['monitor-50']
 
-  # Clean up old revisions (keep last 5)
+  # Cleanup old revisions (keep latest 5) for both environments.
   - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
     id: 'cleanup'
     entrypoint: 'bash'
     args:
       - '-c'
       - |
-        echo "Cleaning up old revisions..."
-        gcloud run revisions list --service=cloudrun-cicd-service --region=us-central1 --format="value(name)" | tail -n +6 | while read revision; do
-          echo "Deleting revision: $revision"
-          gcloud run revisions delete $revision --region=us-central1 --quiet || true
-        done
+        set -euo pipefail
+        source /workspace/deploy.env
+        echo "Cleaning up old revisions for ${SERVICE_NAME}..."
+        gcloud run revisions list --service="${SERVICE_NAME}" --region="${REGION}" --format="value(name)" \
+          | tail -n +6 \
+          | while read -r revision; do
+              [[ -z "${revision}" ]] && continue
+              echo "Deleting revision: ${revision}"
+              gcloud run revisions delete "${revision}" --region="${REGION}" --quiet || true
+            done
     waitFor: ['traffic-100']
 
-# Store images in Artifact Registry
 images:
-  - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:$COMMIT_SHA'
-  - 'us-central1-docker.pkg.dev/$PROJECT_ID/my-repo/cloudrun-cicd:latest'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}:$COMMIT_SHA'
+  - '${_REGION}-docker.pkg.dev/$PROJECT_ID/${_AR_REPO}/${_IMAGE_NAME}:latest'
 
-# Timeout for entire build (30 minutes)
+substitutions:
+  _REGION: 'us-central1'
+  _AR_REPO: 'my-repo'
+  _IMAGE_NAME: 'cloudrun-cicd'
+  _DEPLOY_ENV: 'dev'
+  _SERVICE_NAME_DEV: 'cloudrun-cicd-dev-service'
+  _SERVICE_NAME_PROD: 'cloudrun-cicd-service'
+  _ALLOW_UNAUTHENTICATED: 'true'
+  _MIN_INSTANCES_DEV: '0'
+  _MAX_INSTANCES_DEV: '2'
+  _CPU_DEV: '1'
+  _MEMORY_DEV: '256Mi'
+  _MIN_INSTANCES_PROD: '1'
+  _MAX_INSTANCES_PROD: '10'
+  _CPU_PROD: '1'
+  _MEMORY_PROD: '512Mi'
+
 timeout: 1800s
 
-# Build options
 options:
   machineType: 'N1_HIGHCPU_8'
   logging: CLOUD_LOGGING_ONLY

@@ -85,28 +85,60 @@ curl http://localhost:8080/health
 
 ## CI/CD Pipeline
 
-`cloudbuild.yaml` is designed so that a push to the configured branch (usually `main`) triggers a build and deployment flow.
+`cloudbuild.yaml` now supports both `dev` and `prod` deployments using Cloud Build substitutions.
+
+Pipeline behavior by environment:
+
+1. Common stages for both environments: test, build, push, deploy, health check, cleanup.
+2. `dev`: deploys directly to `cloudrun-cicd-dev-service`.
+3. `prod`: deploys candidate revision with no traffic, validates health, then shifts traffic (10% -> 50% -> 100%).
 
 Pipeline stages:
 
 1. Run tests.
 2. Build container image.
 3. Push image to Artifact Registry.
-4. Deploy new Cloud Run revision with no traffic.
-5. Run health checks against the candidate revision.
-6. Shift traffic in steps (10% -> 50% -> 100%).
+4. Deploy new Cloud Run revision.
+5. Run health checks.
+6. For `prod`, shift traffic in steps (10% -> 50% -> 100%).
 7. Clean up older revisions.
 
-### Create Trigger (example)
+### Create Triggers
+
+Create separate triggers for `dev` and `prod` so each passes a different `_DEPLOY_ENV` value.
+
+Dev trigger (for `develop` branch):
 
 ```bash
 gcloud builds triggers create github \
-  --name="cloudrun-cicd-trigger" \
+  --name="cloudrun-cicd-dev-trigger" \
+  --repo-name="cloudrun-cicd" \
+  --repo-owner="hrshimpi" \
+  --branch-pattern="^develop$" \
+  --build-config="cloudbuild.yaml" \
+  --substitutions="_DEPLOY_ENV=dev"
+```
+
+Prod trigger (for `main` branch):
+
+```bash
+gcloud builds triggers create github \
+  --name="cloudrun-cicd-prod-trigger" \
   --repo-name="cloudrun-cicd" \
   --repo-owner="hrshimpi" \
   --branch-pattern="^main$" \
-  --build-config="cloudbuild.yaml"
+  --build-config="cloudbuild.yaml" \
+  --substitutions="_DEPLOY_ENV=prod"
 ```
+
+### Key Substitutions
+
+- `_DEPLOY_ENV`: `dev` or `prod`
+- `_SERVICE_NAME_DEV`: default `cloudrun-cicd-dev-service`
+- `_SERVICE_NAME_PROD`: default `cloudrun-cicd-service`
+- `_REGION`: default `us-central1`
+- `_AR_REPO`: Artifact Registry repository (default `my-repo`)
+- `_IMAGE_NAME`: container image name (default `cloudrun-cicd`)
 
 ### Required IAM Roles for Cloud Build Service Account
 
